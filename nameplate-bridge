@@ -154,6 +154,30 @@ def rpc_process_verified(port):
         executable is a regular file owned by the user or root, and not
         group/world-writable.
     """
+    def executable_info_for(pid):
+        """Return (name_lower, stat_result) for a process executable.
+
+        The realpath of /proc/PID/exe may not be statable directly (AppImage,
+        Flatpak, Snap, or container mounts expose it only through /proc), so
+        fall back to stat-ing /proc/PID/exe itself. If neither is statable,
+        return just the name and None for the stat result.
+        """
+        try:
+            executable = os.path.realpath(f"/proc/{pid}/exe")
+        except OSError:
+            executable = ""
+        name_lower = os.path.basename(executable).lower()
+        info = None
+        for path in (executable, f"/proc/{pid}/exe"):
+            if not path:
+                continue
+            try:
+                info = os.stat(path)
+                break
+            except OSError:
+                continue
+        return name_lower, info
+
     wanted_port = f"{port:04X}"
     inodes = []
     for proc_net in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -176,13 +200,19 @@ def rpc_process_verified(port):
                        for inode in inodes
                        for fd in fds.iterdir()):
                 continue
-            executable = os.path.realpath(f"/proc/{pid}/exe")
-            executable_info = os.stat(executable)
-            executable_name = os.path.basename(executable).lower()
-            return (looks_like_discord_variant(executable_name)
-                    and stat.S_ISREG(executable_info.st_mode)
-                    and executable_info.st_uid in (0, os.getuid())
-                    and not executable_info.st_mode & 0o022)
+            executable_name, executable_info = executable_info_for(pid)
+            if not looks_like_discord_variant(executable_name):
+                continue
+            # File permission checks when the binary is statable; otherwise
+            # rely on the current-user socket ownership + name match above.
+            if executable_info is not None:
+                if not stat.S_ISREG(executable_info.st_mode):
+                    continue
+                if executable_info.st_uid not in (0, os.getuid()):
+                    continue
+                if executable_info.st_mode & 0o022:
+                    continue
+            return True
         except (OSError, StopIteration, ValueError, UnicodeError):
             continue
     return False
